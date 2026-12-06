@@ -1,5 +1,6 @@
 """Shared desktop palette and native ttk styles; no extra UI dependency."""
 import os
+from pathlib import Path
 from tkinter import font as tkfont, ttk
 
 BG = '#F4F7FB'
@@ -11,8 +12,28 @@ BLUE = '#1E66F5'
 NAVY = '#14243E'
 
 
+def _font_family(root):
+    if os.name != 'nt':
+        return 'Noto Sans CJK KR'
+    families = set(tkfont.families(root))
+    for name in ('맑은 고딕', 'Malgun Gothic'):
+        if name in families:
+            return name
+    # Keep the fallback private to the running app. Localized and English Windows
+    # installations can enumerate the variable typeface under different names.
+    import ctypes
+    font_file = Path(__file__).with_name('assets') / 'fonts' / 'NotoSansKR.ttf'
+    if font_file.is_file():
+        ctypes.windll.gdi32.AddFontResourceExW(str(font_file), 0x10, None)
+        families = set(tkfont.families(root))
+        for name in ('Noto Sans KR', 'Noto Sans KR Thin'):
+            if name in families:
+                return name
+    return tkfont.nametofont('TkDefaultFont', root).actual('family')
+
+
 def configure(root):
-    family = '맑은 고딕' if os.name == 'nt' else 'Noto Sans CJK KR'
+    family = _font_family(root)
     root.configure(background=BG)
     for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont'):
         tkfont.nametofont(name).configure(family=family, size=10)

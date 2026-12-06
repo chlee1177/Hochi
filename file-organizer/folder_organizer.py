@@ -1,6 +1,4 @@
 """Analyze a selected folder with AI, then move originals with a recovery journal."""
-import base64
-import codecs
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -9,11 +7,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import sys
 import uuid
-import zipfile
-from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime import ai_text
@@ -21,24 +18,13 @@ from catalog import Catalog
 from classification import folder_path, name_component, normalized_result
 from privacy import screen_content, screen_name
 from analysis_errors import UnsupportedFile
+from app_storage import StorageError
+from archive_review import ArchiveIssue, can_list_archive, list_archive, selected_member_evidence
+from file_formats import FileEvidence, analysis_kind, disk_kind, evidence, file_type, local_evidence, metadata_group
+from review_actions import trash_items as _trash_items
 
 CATEGORIES = ('업무', '학습', '금융', '개인', '이미지', '오디오', '영상', '개발', '압축', '기타')
 OUTPUT_NAME = 'AI_정리'
-TEXT_LIMIT = 12000
-TEXT_EXTENSIONS = set('txt md csv tsv log json yaml yml xml html css py js ts jsx tsx java c cpp h rs go sh sql rtf'.split())
-TEXT_FILENAMES = {'.gitignore', '.gitattributes', '.editorconfig', 'readme', 'license', 'makefile', 'dockerfile'}
-IMAGE_MIMES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif'}
-
-
-def file_type(path):
-    suffix = path.suffix.lower()
-    names = {'.doc': 'Word 구형 문서', '.docx': 'Word 문서', '.pdf': 'PDF 문서',
-             '.hwp': '한글 문서', '.hwpx': '한글 문서', '.ppt': 'PowerPoint 문서',
-             '.pptx': 'PowerPoint 문서', '.xls': 'Excel 문서', '.xlsx': 'Excel 문서',
-             '.zip': 'ZIP 압축 파일', '.7z': '7z 압축 파일', '.mp3': '오디오', '.mp4': '영상'}
-    kind = names.get(suffix, '이미지' if suffix in IMAGE_MIMES else
-                     '텍스트/코드' if suffix.lstrip('.') in TEXT_EXTENSIONS or path.name.lower() in TEXT_FILENAMES else '알 수 없는 형식')
-    return f'{kind} ({suffix or "확장자 없음"} · 확장자 기준)'
 
 
 class Cancelled(ValueError):
@@ -61,88 +47,24 @@ def snapshot(path):
     return [info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev]
 
 
-def digest(path):
+def digest(path, cancel=None):
     result = hashlib.sha256()
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            check_cancel(cancel)
             result.update(chunk)
     return result.hexdigest()
 
 
-def evidence(path, use_content=True):
-    """Bounded excerpts; explicitly describe fallback instead of claiming full reading."""
-    fallback = '파일명만 분석'
-    if not use_content:
-        return [], fallback
-    suffix = path.suffix.lower()
-    if suffix.lstrip('.') in TEXT_EXTENSIONS or path.name.lower() in TEXT_FILENAMES:
-        with path.open('rb') as stream:
-            raw = stream.read(64 * 1024)
-        text = None
-        for encoding in ('utf-8-sig', 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8', 'cp949'):
-            try:
-                text = codecs.getincrementaldecoder(encoding)().decode(raw, final=False)
-                break
-            except UnicodeError:
-                continue
-        if text is None:
-            return [], fallback + ' (문자 인코딩 미지원)'
-        if not text.strip():
-            return [], fallback + ' (내용 없음)'
-        return [{'type': 'input_text', 'text': text[:TEXT_LIMIT]}], '텍스트 앞부분 분석 (최대 12,000자)'
-    if suffix == '.docx':
-        try:
-            with zipfile.ZipFile(path) as archive:
-                info = archive.getinfo('word/document.xml')
-                if info.file_size > 16 * 1024 * 1024:
-                    return [], fallback + ' (문서 추출 크기 초과)'
-                root = ElementTree.fromstring(archive.read(info))
-            text = ' '.join(node.text or '' for node in root.iter() if node.tag.endswith('}t'))
-            if not text.strip():
-                return [], fallback + ' (텍스트 없음)'
-            return [{'type': 'input_text', 'text': text[:TEXT_LIMIT]}], 'DOCX 텍스트 앞부분 분석 (최대 12,000자)'
-        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError, RuntimeError, NotImplementedError):
-            return [], fallback + ' (DOCX 텍스트 추출 불가)'
-    if suffix == '.pdf':
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            return [], fallback + ' (PDF 분석 패키지 미설치)'
-        if path.stat().st_size > 32 * 1024 * 1024:
-            return [], fallback + ' (PDF 32 MiB 초과)'
-        try:
-            reader = PdfReader(path)
-            if reader.is_encrypted:
-                return [], fallback + ' (암호화 PDF)'
-            parts = []
-            for page in reader.pages[:10]:
-                parts.append((page.extract_text() or '')[:TEXT_LIMIT])
-                if sum(map(len, parts)) >= TEXT_LIMIT:
-                    break
-            text = '\n'.join(parts)[:TEXT_LIMIT]
-            if not text.strip():
-                return [], fallback + ' (스캔 PDF 또는 텍스트 없음)'
-            return [{'type': 'input_text', 'text': text}], 'PDF 텍스트 일부 분석 (최대 10쪽·12,000자)'
-        except Exception:
-            return [], fallback + ' (PDF 텍스트 추출 불가)'
-    if suffix in IMAGE_MIMES:
-        if path.stat().st_size > 8 * 1024 * 1024:
-            return [], fallback + ' (이미지 8 MiB 초과)'
-        raw = path.read_bytes()
-        valid = (suffix == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n')
-                 or suffix in ('.jpg', '.jpeg') and raw.startswith(b'\xff\xd8\xff')
-                 or suffix == '.webp' and raw.startswith(b'RIFF') and raw[8:12] == b'WEBP'
-                 or suffix == '.gif' and raw.startswith((b'GIF87a', b'GIF89a')))
-        if not valid:
-            return [], fallback + ' (이미지 형식 불일치)'
-        url = f'data:{IMAGE_MIMES[suffix]};base64,' + base64.b64encode(raw).decode('ascii')
-        return [{'type': 'input_image', 'image_url': url, 'detail': 'low'}], '이미지 분석'
-    return [], fallback + ' (내용 분석 미지원 형식)'
-
-
 class FolderOrganizer:
-    def __init__(self, folder, recursive=True, use_content=True, ai=None, sensitive_terms=(), output=None):
+    def __init__(self, folder, recursive=True, use_content=True, ai=None, sensitive_terms=(), output=None, *, storage=None):
         self.root = Path(folder).expanduser().resolve(strict=True)
+        self.storage = storage
+        self.on_plan_changed = None
+        self.on_storage_warning = None
+        self.data_root = Path(storage.root).resolve() if storage is not None else None
+        if self.is_private(self.root):
+            raise ValueError('FileNest 데이터 폴더 외부에서 정리할 원본 폴더를 선택하세요.')
         if not self.root.is_dir():
             raise ValueError('정리할 폴더를 선택하세요.')
         from project import load_project
@@ -157,7 +79,41 @@ class FolderOrganizer:
         self.skipped = []
         self.sensitive_terms = tuple(sensitive_terms)
 
+    def is_private(self, path):
+        return self.data_root is not None and path.is_relative_to(self.data_root)
+
+    @contextmanager
+    def _saving(self, label):
+        try:
+            yield
+        except (StorageError, OSError, sqlite3.Error) as error:
+            if self.on_storage_warning is None:
+                raise
+            self.on_storage_warning(f'{label} 저장 문제 · {error}')
+
+    def record_activity(self, kind, details):
+        if self.storage is not None:
+            with self._saving('작업 이력'):
+                self.storage.add_event(kind, source=str(self.root), details=dict(details))
+
+    @contextmanager
+    def record_failures(self, kind, details):
+        try:
+            yield
+        except Exception as error:
+            cancelled = isinstance(error, Cancelled)
+            self.record_activity(kind + (' 취소' if cancelled else ' 실패'), {
+                **details, 'failed': int(not cancelled), 'error_type': type(error).__name__})
+            raise
+
+    def _plan_changed(self):
+        if self.on_plan_changed is not None:
+            with self._saving('검토 초안'):
+                self.on_plan_changed(self)
+
     def _validate_output(self):
+        if self.is_private(self.output):
+            raise ValueError('FileNest 데이터 폴더 외부에 정리 결과를 저장하세요.')
         if self.output == self.root or self.root.is_relative_to(self.output):
             raise ValueError('저장 폴더는 작업 폴더와 같거나 그 상위일 수 없습니다.')
         if '..' in self.output.parts or any(is_link(p) for p in [self.output, *self.output.parents]):
@@ -218,6 +174,8 @@ class FolderOrganizer:
 
     def _safe(self, path, parent):
         path = Path(path)
+        if self.is_private(path):
+            raise ValueError('FileNest 데이터 폴더 안의 파일은 정리 작업에서 제외됩니다.')
         if '..' in path.parts or not path.is_relative_to(parent) or path == parent:
             raise ValueError('저장된 경로가 허용 범위를 벗어났습니다.')
         for component in [path, *path.parents]:
@@ -231,6 +189,17 @@ class FolderOrganizer:
 
     def scan(self, cancel=None):
         files, self.skipped = [], []
+        counts = {}
+        with self.record_failures('폴더 스캔', counts):
+            try:
+                self._scan_into(files, cancel)
+            finally:
+                counts.update(files=len(files), skipped=len(self.skipped))
+        self.record_activity('폴더 스캔 완료', counts)
+        return files
+
+    def _scan_into(self, files, cancel):
+        check_cancel(cancel)
         def failed(error):
             raise error
         for directory, dirs, names in os.walk(self.root, followlinks=False, onerror=failed):
@@ -239,7 +208,7 @@ class FolderOrganizer:
             keep = []
             for name in sorted(dirs):
                 path = base / name
-                if path == self.output or (path / '.hochi-source.json').is_file() or name.startswith('.hochi-') or name.startswith('.hochi.'):
+                if self.is_private(path) or path == self.output or (path / '.hochi-source.json').is_file() or name.startswith('.hochi-') or name.startswith('.hochi.'):
                     continue
                 if is_link(path):
                     self.skipped.append(str(path.relative_to(self.root)))
@@ -254,35 +223,87 @@ class FolderOrganizer:
                     self.skipped.append(str(path.relative_to(self.root)))
                     continue
                 files.append({'relative': str(path.relative_to(self.root)), 'snapshot': snapshot(path)})
-        return files
 
-    def _analyze_file(self, item, allow_external=False, cancel=None):
-        check_cancel(cancel)
+    def _verify_file(self, item, checksum=None, cancel=None):
         path = self._safe(self.root / item['relative'], self.root)
-        if snapshot(path) != item['snapshot']:
+        if snapshot(path) != item['snapshot'] or (checksum and digest(path, cancel) != checksum):
             raise ValueError(f'분석 중 파일이 바뀌었습니다: {item["relative"]}')
-        checksum = digest(path)
+        return path
+
+    def _analyze_file(self, item, allow_external=False, cancel=None, members=()):
+        check_cancel(cancel)
+        path = self._verify_file(item)
+        checksum = digest(path, cancel)
+        if item.get('sha256') and item['sha256'] != checksum:
+            raise ValueError(f'분석 중 파일이 바뀌었습니다: {item["relative"]}')
+        kind = disk_kind(path)
+        if kind == 'metadata' and not self.use_content and not metadata_group(path):
+            kind = 'filename'
         reasons = screen_name(item['relative'], self.sensitive_terms)
-        parts, scope = [], '로컬 사전 검사'
-        if not reasons or allow_external:
-            # Inspect text locally even in filenames-only mode to hold sensitive files.
-            parts, scope = evidence(path, True)
-            reasons += screen_content(parts, scope)
+        data = FileEvidence(scope='로컬 사전 검사')
+        local_review = ''
+        summary = ''
+        if not item['snapshot'][0]:
+            data.scope = '0바이트 파일 (실제 파일 크기)'
+        elif kind in ('audio', 'video'):
+            local_review = '제목만 로컬 검토'
+            summary = path.name
+        elif kind == 'metadata':
+            local_review = '파일 정보로 로컬 검토'
+            modified = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+            summary = f'{file_type(path)} · {item["snapshot"][0]:,}바이트 · 수정 {modified}'
+        elif kind == 'archive':
+            if not members:
+                if can_list_archive(path):
+                    local_review = '내부 목록 확인 후 분석할 항목을 선택하세요.'
+                else:
+                    local_review = '내부 목록 미지원 압축 형식 · 파일 정보로 로컬 검토'
+                    summary = f'{file_type(path)} · {item["snapshot"][0]:,}바이트'
+            else:
+                if not self.use_content:
+                    raise ValueError('압축 항목을 분석하려면 파일 내용 분석을 켜세요.')
+                for name in members:
+                    reasons.extend(screen_name(name, self.sensitive_terms))
+                def extract_member(member):
+                    result = local_evidence(member, cancel=lambda: check_cancel(cancel))
+                    return result.parts, result.scope
+                try:
+                    parts, scope = selected_member_evidence(path, members, extract_member, cancel=cancel)
+                except ArchiveIssue:
+                    check_cancel(cancel)
+                    raise
+                data = FileEvidence(parts, scope)
+        elif kind != 'filename' and (not reasons or allow_external or kind == 'visual'):
+            data = local_evidence(path, approved=allow_external and self.use_content,
+                                  cancel=lambda: check_cancel(cancel))
+
+        reasons += screen_content(data.parts, data.scope, self.sensitive_terms)
+        if data.visual and not allow_external:
+            reasons.append('이미지 AI 분석은 파일별 승인 필요')
+        reasons = list(dict.fromkeys(reasons))
         classified = {**item, 'id': item.get('id') or uuid.uuid4().hex,
                       'sha256': checksum, 'current_path': item['relative'], 'new_name': path.name,
                       'updated_at': datetime.now(timezone.utc).isoformat(), 'sensitive': bool(reasons),
-                      'review_reasons': list(dict.fromkeys(reasons)), 'approved_move': False,
-                      'external_approved': allow_external, 'file_type': file_type(path),
-                      'analysis_skipped': False, 'skip_reason': ''}
-        if self.use_content and not parts and scope != '로컬 사전 검사':
-            self._mark_skipped(classified, scope.replace('파일명만 분석', '내용 분석 불가'), scope)
-        elif reasons and not allow_external:
-            classified.update(category='검토필요', folder='검토필요', reason='; '.join(reasons),
-                              scope='외부 전송 안 함 · 로컬 검사', summary='', tags=[], confidence=0.0,
-                              review_required=True, selected=False, status='review')
+                      'review_reasons': reasons, 'approved_move': False, 'file_type': file_type(path, kind),
+                      'external_approved': allow_external, 'analysis_skipped': False, 'skip_reason': '',
+                      'kind': kind, 'visual': data.visual, 'ocr_preview': data.preview,
+                      'archive_members': tuple(members)}
+        parts, scope = data.parts, data.scope
+        extraction_failed = (self.use_content and not local_review and not parts and not data.visual
+                             and scope != '로컬 사전 검사')
+        if not item['snapshot'][0] or extraction_failed:
+            scope = scope.replace('파일명만 분석', '내용 분석 불가')
+            self._mark_skipped(classified, scope, scope)
+        elif local_review or (reasons and not allow_external):
+            review_reasons = list(dict.fromkeys([*reasons, *([local_review] if local_review else [])]))
+            classified.update(category='검토필요', folder='검토필요', reason=' · '.join(review_reasons),
+                              scope=local_review or scope, summary=summary, tags=[], confidence=0.0,
+                              review_reasons=review_reasons, review_required=True, selected=False, status='review')
         else:
             if not self.use_content:
                 parts, scope = [], '파일명만 분석'
+            check_cancel(cancel)
+            self._verify_file(item, checksum, cancel)
             request = [{'type': 'input_text', 'text': json.dumps({'filename': path.name, 'relative_path': item['relative'],
                         'size': item['snapshot'][0], 'analysis_scope': scope}, ensure_ascii=False)}, *parts]
             instructions = ('파일의 실제 주제·목적·상황에 따라 1~3단계 폴더를 제안하세요. 예시 이름을 그대로 강제하지 마세요. '
@@ -299,12 +320,11 @@ class FolderOrganizer:
             except UnsupportedFile as error:
                 self._mark_skipped(classified, str(error), scope)
                 check_cancel(cancel)
-                if snapshot(path) != item['snapshot'] or digest(path) != checksum:
-                    raise ValueError(f'분석 중 파일이 바뀌었습니다: {item["relative"]}')
+                self._verify_file(item, checksum, cancel)
                 return classified
             except json.JSONDecodeError:
                 raise ValueError(f'AI 응답이 JSON이 아닙니다: {path.name}') from None
-            output_flags = screen_content([{'type': 'input_text', 'text': json.dumps(result, ensure_ascii=False)}], '')
+            output_flags = screen_content([{'type': 'input_text', 'text': json.dumps(result, ensure_ascii=False)}], '', self.sensitive_terms)
             if output_flags:
                 classified['sensitive'] = True
                 classified['review_reasons'] += ['AI 결과에 민감정보 형태 감지']
@@ -319,8 +339,7 @@ class FolderOrganizer:
             classified.update(**result, scope=scope, review_required=review, selected=not review,
                               status='review' if review else 'analyzed')
         check_cancel(cancel)
-        if snapshot(path) != item['snapshot'] or digest(path) != checksum:
-            raise ValueError(f'분석 중 파일이 바뀌었습니다: {item["relative"]}')
+        self._verify_file(item, None if local_review else checksum, cancel)
         return classified
 
     def _mark_skipped(self, item, reason, scope):
@@ -349,27 +368,37 @@ class FolderOrganizer:
         for item, changed in zip(items, replacements):
             item.update(changed)
         self.plan['id'] = uuid.uuid4().hex
+        self._plan_changed()
         return items
 
     def analyze(self, progress=None, cancel=None):
+        counts = {'files': 0, 'processed': 0, 'held': 0, 'skipped': 0}
+        self.record_activity('파일 분석 시작', {})
         self.plan = None
-        self._validate_output()
-        files = self.scan(cancel)
-        if not files:
-            raise ValueError('분석할 파일이 없습니다. AI_정리 폴더와 링크는 제외됩니다.')
-        items = []
-        for index, item in enumerate(files, 1):
-            check_cancel(cancel)
-            classified = self._analyze_file(item, cancel=cancel)
-            items.append(classified)
-            if progress:
-                progress('analyze', index, len(files), classified)
-        self.plan = {'id': uuid.uuid4().hex, 'items': items}
-        try:
-            self._save_plan()
-        except Exception:
-            self.plan = None
-            raise
+        with self.record_failures('파일 분석', counts):
+            self._validate_output()
+            files = self.scan(cancel)
+            counts['files'] = len(files)
+            if not files:
+                raise ValueError('분석할 파일이 없습니다. AI_정리 폴더와 링크는 제외됩니다.')
+            items = []
+            for index, item in enumerate(files, 1):
+                check_cancel(cancel)
+                classified = self._analyze_file(item, cancel=cancel)
+                items.append(classified)
+                counts['processed'] = index
+                counts['held'] += int(classified['review_required'])
+                counts['skipped'] += int(classified['analysis_skipped'])
+                if progress:
+                    progress('analyze', index, len(files), classified)
+            self.plan = {'id': uuid.uuid4().hex, 'items': items}
+            try:
+                self._save_plan()
+            except Exception:
+                self.plan = None
+                raise
+        self._plan_changed()
+        self.record_activity('파일 분석 완료', counts)
         return self.plan
 
     def edit_item(self, relative, folder, new_name, selected, approve_review=False):
@@ -393,25 +422,65 @@ class FolderOrganizer:
                 'file': relative, 'folder': destination, 'new_name': filename, 'selected': bool(selected), 'approved_move': approved}})
         item.update(replacement)
         self.plan['id'] = uuid.uuid4().hex
+        self._plan_changed()
         return item
+
+    def _pending_item(self, relative):
+        if not self.plan:
+            raise ValueError('먼저 폴더를 분석하세요.')
+        for item in self.plan['items']:
+            if item['relative'] == relative:
+                return item
+        raise ValueError('현재 계획에 없는 파일입니다.')
+
+    def archive_inventory(self, relative, cancel=None):
+        item = self._pending_item(relative)
+        path = self._verify_file(item, item['sha256'], cancel)
+        if analysis_kind(path) != 'archive':
+            raise ValueError('압축 파일을 선택하세요.')
+        try:
+            inventory = list_archive(path, cancel=cancel)
+        except ArchiveIssue:
+            check_cancel(cancel)
+            raise
+        self._verify_file(item)
+        return inventory
+
+    def _save_review(self, original, changed, event):
+        changed.update(review_required=True, selected=False, approved_move=False,
+                       status='skipped' if changed.get('analysis_skipped') else 'review')
+        with self._locked():
+            self._catalog().upsert([self._record(changed)],
+                                   event={'kind': event, 'detail': {'file': original['relative']}})
+        original.update(changed)
+        self.plan['id'] = uuid.uuid4().hex
+        self._plan_changed()
+        return original
+
+    def analyze_archive_members(self, relative, names, cancel=None):
+        item = self._pending_item(relative)
+        names = tuple(names)
+        if item.get('kind') != 'archive' or not names:
+            raise ValueError('분석할 압축 항목을 선택하세요.')
+        changed = self._analyze_file(item, cancel=cancel, members=names)
+        return self._save_review(item, changed, '압축 선택 항목 검토')
 
     def analyze_reviewed(self, relative, allow_external=False, cancel=None):
         if not allow_external:
-            raise ValueError('이 파일의 외부 AI 전송에 대한 명시적 승인이 필요합니다.')
-        if not self.plan:
-            raise ValueError('먼저 폴더를 분석하세요.')
-        index = next((i for i, item in enumerate(self.plan['items']) if item['relative'] == relative), None)
-        if index is None:
-            raise ValueError('현재 계획에 없는 파일입니다.')
-        item = self._analyze_file(self.plan['items'][index], allow_external=True, cancel=cancel)
-        # Permission to send does not grant permission to move a held file.
-        item.update(review_required=True, selected=False, approved_move=False,
-                    status='skipped' if item.get('analysis_skipped') else 'review')
-        with self._locked():
-            self._catalog().upsert([self._record(item)], event={'kind': '개별 AI 전송 승인', 'detail': {'file': relative}})
-        self.plan['items'][index] = item
-        self.plan['id'] = uuid.uuid4().hex
-        return item
+            raise ValueError('이 파일의 AI 전송에 대한 명시적 승인이 필요합니다.')
+        item = self._pending_item(relative)
+        if item.get('kind') in ('audio', 'video', 'metadata') or (
+                item.get('kind') == 'archive' and not item.get('archive_members')):
+            raise ValueError('이 항목은 로컬 검토 대상입니다.')
+        changed = self._analyze_file(item, allow_external=True, cancel=cancel,
+                                     members=item.get('archive_members', ()))
+        return self._save_review(item, changed, '개별 AI 전송 승인')
+
+    def trash_items(self, relatives):
+        result = _trash_items(self, relatives)
+        if result['removed']:
+            self._plan_changed()
+        return result
 
     def search(self, query='', include_previous=False):
         from versions import VersionMonitor
@@ -424,6 +493,10 @@ class FolderOrganizer:
     def _live_records(self):
         records = []
         for record in self._catalog().records():
+            if record.get('status') == 'trashed':
+                continue
+            if self.is_private(self.root / record['current_path']):
+                continue
             path = self.resolve_record(record['current_path'])
             if not path.is_file():
                 continue
@@ -447,7 +520,8 @@ class FolderOrganizer:
         roots = [self.root] + ([self.output] if not self.output.is_relative_to(self.root) and self.output.exists() else [])
         for directory, dirs, names in (entry for root in roots for entry in os.walk(root, followlinks=False, onerror=failed)):
             base = Path(directory)
-            dirs[:] = [name for name in dirs if not is_link(base / name) and (self.recursive or base.is_relative_to(self.output) or (base / name) == self.output)]
+            dirs[:] = [name for name in dirs if not self.is_private(base / name) and not is_link(base / name)
+                       and (self.recursive or base.is_relative_to(self.output) or (base / name) == self.output)]
             for name in names:
                 check_cancel(cancel)
                 path = base / name
@@ -461,7 +535,7 @@ class FolderOrganizer:
             for path in paths:
                 check_cancel(cancel)
                 before = snapshot(path)
-                checksum = digest(path)
+                checksum = digest(path, cancel)
                 if snapshot(path) != before:
                     raise ValueError('중복 검사 중 파일이 변경되었습니다.')
                 matches[checksum].append(self.record_path(path))
@@ -541,6 +615,18 @@ class FolderOrganizer:
         shutil.copystat(source, target)
 
     def apply(self, plan_id, progress=None, cancel=None):
+        original = self.plan
+        counts = {'files': sum(bool(item['selected']) for item in original['items']) if original else 0}
+        try:
+            with self.record_failures('파일 이동', counts):
+                result = self._apply(plan_id, progress, cancel)
+        finally:
+            if self.plan is not original:
+                self._plan_changed()
+        self.record_activity('파일 이동 완료', {**counts, 'moves': len(result['moves']), 'held': result['held']})
+        return result
+
+    def _apply(self, plan_id, progress, cancel):
         if not self.plan or self.plan['id'] != plan_id:
             raise ValueError('AI 분석을 먼저 실행하세요.')
         selected = [item for item in self.plan['items'] if item['selected']]
@@ -556,7 +642,10 @@ class FolderOrganizer:
             previous = self._read_journal()
             if previous and previous.get('state') != 'complete':
                 raise ValueError('미완료 작업이 있습니다. 마지막 정리 되돌리기를 먼저 실행하세요.')
-            actual = {item['relative']: item['snapshot'] for item in self.scan(cancel)}
+            checked = []
+            self.skipped = []
+            self._scan_into(checked, cancel)
+            actual = {item['relative']: item['snapshot'] for item in checked}
             planned = {item['relative']: item['snapshot'] for item in self.plan['items']}
             if actual != planned:
                 self.plan = None
@@ -579,7 +668,7 @@ class FolderOrganizer:
                         name = Path(item['new_name'])
                         target = folder / f'{name.stem} ({number}){name.suffix}'
                         number += 1
-                    checksum = digest(source)
+                    checksum = digest(source, cancel)
                     if checksum != item['sha256']:
                         raise ValueError(f'분석 후 파일 내용이 바뀌었습니다: {source.name}')
                     move = {'source': item['relative'], 'target': str(target.relative_to(self.output)), 'sha256': checksum}
@@ -653,6 +742,13 @@ class FolderOrganizer:
                 target.unlink()
 
     def undo(self):
+        with self.record_failures('이동 되돌리기', {}):
+            count = self._undo()
+        self._plan_changed()
+        self.record_activity('이동 되돌리기 완료', {'files': count})
+        return count
+
+    def _undo(self):
         with self._locked():
             journal = self._read_journal()
             if not journal:

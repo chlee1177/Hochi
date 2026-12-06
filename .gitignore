@@ -11,3 +11,5 @@ local.properties
 core
 dist/
 *.spec
+/file-organizer/google_oauth_client.json
+!/file-organizer/installer/FileNest.spec

@@ -20,7 +20,7 @@ PATTERNS = (
 def screen_name(relative, extra_terms=()):
     value = unicodedata.normalize('NFKC', str(relative)).casefold()
     reasons = []
-    if any(term.casefold() in value for term in (*NAME_TERMS, *extra_terms) if term.strip()):
+    if any(unicodedata.normalize('NFKC', term.strip()).casefold() in value for term in (*NAME_TERMS, *extra_terms) if term.strip()):
         reasons.append('민감 파일명 또는 경로 키워드')
     name = value.replace('\\', '/').rsplit('/', 1)[-1]
     if name == '.env' or name.startswith('.env.') or any(name.endswith(ext) for ext in SECRET_EXTENSIONS):
@@ -29,15 +29,17 @@ def screen_name(relative, extra_terms=()):
     return list(dict.fromkeys(reasons))
 
 
-def screen_content(parts, scope):
+def screen_content(parts, scope, extra_terms=()):
     reasons = []
+    keywords = tuple(unicodedata.normalize('NFKC', word.strip()).casefold() for word in extra_terms if word.strip())
     for part in parts:
         if part.get('type') == 'input_image':
             reasons.append('이미지의 민감정보를 로컬에서 검사할 수 없음')
         if part.get('type') == 'input_text':
             value = unicodedata.normalize('NFKC', part.get('text', ''))
             reasons.extend(label for label, pattern in PATTERNS if pattern.search(value))
-            if any(word in value.casefold() for word in ('대외비', '기밀', 'confidential', '주민등록등본', '급여명세', '진료기록')):
+            folded = value.casefold()
+            if any(word in folded for word in (*keywords, '대외비', '기밀', 'confidential', '주민등록등본', '급여명세', '진료기록')):
                 reasons.append('민감 문서 내용 키워드')
     if any(word in scope for word in ('암호화', '스캔 PDF', '추출 불가', '인코딩 미지원')):
         reasons.append('내용을 로컬에서 검사할 수 없음')

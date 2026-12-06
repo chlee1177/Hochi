@@ -45,9 +45,9 @@ def capture(root, name):
         ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(path)
 
 
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
     root = tk.Tk()
-    app = App(root)
+    app = App(root, data_dir=data)
     app.provider.set('openai')
     root.update()
     assert app.tabs.index(app.tabs.select()) == 4
@@ -249,9 +249,9 @@ with tempfile.TemporaryDirectory() as directory:
     app.close()
 
 # v6: independent output, reusable rules, local version review and search defaults.
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
     root = tk.Tk()
-    app = App(root)
+    app = App(root, data_dir=data)
     root.update()
     base = Path(directory)
     source = base / '작업'
@@ -356,9 +356,9 @@ with tempfile.TemporaryDirectory() as directory:
     print('PASS GUI v6: external destination persistence, slash/backslash rules, remembered edit, monitoring, explicit grouping/final, previous-version search, move/undo and source-switch reset')
 
 # v6.2: an unsupported file must not discard the other files' analysis.
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
     root = tk.Tk()
-    app = App(root)
+    app = App(root, data_dir=data)
     root.update()
     folder = Path(directory)
     for name in ('a.txt', 'b.doc', 'c.docx', 'd.txt'):
@@ -405,9 +405,9 @@ with tempfile.TemporaryDirectory() as directory:
     print('PASS GUI v6.2: unsupported files continue, type/reason display, skipped filter, open location, manual skip, supported-only move and undo')
 
 # v6.3: project setup is independent of AI and explicit monitoring actions.
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
     root = tk.Tk()
-    app = App(root)
+    app = App(root, data_dir=data)
     app.key.set('')
     app.provider.set('openai')
     root.update()

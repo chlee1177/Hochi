@@ -57,12 +57,13 @@ class SkipAnalysisTests(unittest.TestCase):
         self.write('b.mp3')
         plan = self.engine.analyze()
         self.ai.assert_not_called()
-        self.assertTrue(all(i['status'] == 'skipped' for i in plan['items']))
+        self.assertEqual([i['status'] for i in plan['items']], ['skipped', 'review'])
+        self.assertEqual(plan['items'][1]['summary'], 'b.mp3')
         self.assertEqual(self.engine.apply(plan['id'])['moves'], [])
         self.assertTrue((self.root / 'a.hwp').exists())
 
     def test_explicit_filename_mode_can_classify_unknown_format(self):
-        self.write('a.doc')
+        self.write('a.unrecognized')
         self.engine.use_content = False
         item = self.engine.analyze()['items'][0]
         self.assertFalse(item['analysis_skipped'])

@@ -253,20 +253,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('DOCX', scope)
 
     def test_unsupported_and_invalid_documents_are_explicit(self):
-        for name in ('audio.mp3', 'broken.docx', 'wrong.png'):
+        for name, reason in [('audio.mp3', '제외'), ('broken.docx', '추출 불가'), ('wrong.png', '불일치')]:
             path = self.root / name
             path.write_bytes(b'not a valid document')
             content, scope = evidence(path)
             self.assertEqual(content, [])
-            self.assertIn('파일명만', scope)
+            self.assertIn(reason, scope)
 
-    def test_image_payload_is_forwarded(self):
+    def test_default_evidence_keeps_image_local(self):
         path = self.root / 'pixel.png'
         # Real one-pixel PNG; no external service is called.
         path.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXZkAAAAASUVORK5CYII='))
         content, scope = evidence(path)
-        self.assertEqual(scope, '이미지 분석')
-        self.assertTrue(content[0]['image_url'].startswith('data:image/png;base64,'))
+        self.assertIn('로컬 OCR', scope)
+        self.assertFalse(any(part['type'] == 'input_image' for part in content))
 
     def test_blank_pdf_has_explicit_fallback(self):
         try:

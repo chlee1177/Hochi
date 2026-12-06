@@ -1,10 +1,12 @@
 """Destination preferences, editable classification rules and version review UI."""
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from folder_organizer import FolderOrganizer, OUTPUT_NAME
+from cloud_ui import open_drive_dialog
 from project import load_project, save_project
 from versions import VersionMonitor
 
@@ -30,14 +32,47 @@ class ProjectUI:
         self.quiet_days.set(7)
         self.monitor_hint.set('감시 중지 · 선택한 작업 폴더에서 감시를 시작하세요.')
         try:
-            if self.folder.get().strip() and Path(self.folder.get().strip()).is_dir():
-                config = load_project(self.folder.get().strip())
-                self.output_folder.set(config['output'])
-                self.quiet_days.set(config['quiet_days'])
-        except (ValueError, OSError) as error:
+            source = self.folder.get().strip()
+            if source and Path(source).expanduser().is_dir():
+                folder = Path(source).expanduser().resolve()
+                saved = self.storage.load_project_settings(folder)
+                # Existing engines also read the per-source file, so changes made
+                # with a previous FileNest release remain visible in this version.
+                config = (load_project(folder) if (folder / '.hochi-project.json').exists() else saved)
+                if not saved and config:
+                    self.storage.save_project_settings(folder, config)
+                self.output_folder.set(config.get('output', ''))
+                self.quiet_days.set(config.get('quiet_days', 7))
+                if saved.get('monitor_enabled'):
+                    output = self.output_folder.get() or str(folder / OUTPUT_NAME)
+                    if Path(output).is_dir() and saved.get('output', output) == output:
+                        FolderOrganizer(folder, output=output, storage=self.storage)
+                        self.monitor_enabled.set(True)
+                        self.monitor_hint.set('저장한 감시 설정을 복원했습니다. 원본과 보관 폴더를 주기적으로 확인합니다.')
+                    else:
+                        self.monitor_hint.set('이전 보관 폴더가 없거나 위치가 바뀌어 감시를 일시 중지했습니다.')
+        except (ValueError, OSError, sqlite3.Error) as error:
             self.monitor_hint.set('설정 읽기 실패: ' + str(error))
         self.destination_hint.set('저장 위치: ' + (self.output_folder.get() or '작업 폴더/' + OUTPUT_NAME))
         self.reset_project_draft()
+        self.schedule_review_restore()
+
+    def remember_folder(self, _event=None, *, raise_errors=False):
+        source = self.folder.get().strip()
+        if not source:
+            return
+        try:
+            folder = Path(source).expanduser().resolve(strict=True)
+            if not folder.is_dir() or str(folder) == self._last_folder or folder.is_relative_to(self.storage.root.resolve()):
+                return
+            self.storage.remember_folder(folder, make_current=True)
+            self._last_folder = str(folder)
+        except FileNotFoundError:
+            return
+        except (ValueError, OSError, sqlite3.Error) as error:
+            if raise_errors:
+                raise
+            self.status.set('작업 폴더 기록 실패 · ' + str(error))
 
     def open_project_settings(self):
         self.navigate(4)
@@ -77,6 +112,9 @@ class ProjectUI:
         self.project_save_button = ttk.Button(actions, text='설정 저장', style='Primary.TButton', command=self.save_project_settings)
         self.project_save_button.pack(side='right')
         ttk.Button(actions, text='파일 정리 화면으로 →', command=lambda: self.navigate(0)).pack(side='left')
+        drive = ttk.Button(actions, text='Google Drive에 업로드', command=lambda: open_drive_dialog(self))
+        drive.pack(side='left', padx=8)
+        self.controls.append(drive)
         reset = ttk.Button(actions, text='변경 취소', command=self.reset_project_draft)
         reset.pack(side='right', padx=8)
         self.controls += [output_entry, browse_button, days, self.project_save_button, reset]
@@ -92,7 +130,7 @@ class ProjectUI:
             output = self.project_output_draft.get().strip()
             if not output:
                 raise ValueError('저장할 폴더를 지정하세요.')
-            updated = FolderOrganizer(source, output=output)
+            updated = FolderOrganizer(source, output=output, storage=self.storage)
             previous_output = Path(self.output_folder.get()).expanduser().absolute() if self.output_folder.get() else updated.root / OUTPUT_NAME
             output_changed = updated.output != previous_output
             had_plan = bool(self.engine and self.engine.plan)
@@ -104,6 +142,10 @@ class ProjectUI:
                 self.version_table.delete(*self.version_table.get_children())
                 self.version_items.clear()
                 self.monitor_hint.set('저장 위치 변경 · 버전 관리에서 감시를 다시 시작하세요.')
+            self.storage.save_project_settings(updated.root, {
+                'output': str(updated.output), 'quiet_days': self.quiet_days.get(),
+                'monitor_enabled': self.monitor_enabled.get()})
+            self.remember_folder(raise_errors=True)
             self.destination_hint.set('저장 위치: ' + str(updated.output))
             self.reset_project_draft()
             message = '저장 완료 · AI 분석은 파일 정리, 감시는 버전 관리에서 시작하세요.'
@@ -111,7 +153,7 @@ class ProjectUI:
                 message += ' 저장 위치가 바뀌어 기존 분류 계획은 다시 분석해야 합니다.'
             self.project_notice.set(message)
             self.status.set('저장·감시 설정 저장 완료')
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, sqlite3.Error) as error:
             self.project_notice.set('저장 실패: ' + str(error))
             messagebox.showerror('설정 저장 실패', str(error))
 
@@ -198,14 +240,44 @@ class ProjectUI:
         self.controls.append(more)
 
     def toggle_monitor(self):
-        if self.monitor_enabled.get():
+        enabled = self.monitor_enabled.get()
+        try:
+            source = self.folder.get().strip()
+            if not source:
+                raise ValueError('감시할 작업 폴더를 먼저 선택하세요.')
+            folder = Path(source).expanduser().resolve()
+            if enabled:
+                engine = self.new_engine()
+                self.remember_folder(raise_errors=True)
+                self.storage.save_project_settings(engine.root, {
+                    'output': str(engine.output), 'quiet_days': self.quiet_days.get(), 'monitor_enabled': True})
+            else:
+                self.storage.save_project_settings(folder, {'monitor_enabled': False})
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.monitor_enabled.set(False)
+            self.monitor_hint.set('감시 설정 실패 · ' + str(error))
+            return
+        if enabled:
             self.refresh_versions()
         else:
             self.monitor_hint.set('감시 중지 · 기록과 태그는 유지됩니다.')
+        try:
+            self.storage.add_event('감시 켜기' if enabled else '감시 끄기', folder)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.status.set('감시 작업 기록 실패 · ' + str(error))
+
+    def set_monitor_stopped(self):
+        self.monitor_enabled.set(False)
+        source = self.folder.get().strip()
+        if source and Path(source).is_dir():
+            try:
+                self.storage.save_project_settings(Path(source).resolve(), {'monitor_enabled': False})
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.status.set('감시 중지 설정 저장 실패 · ' + str(error))
 
     def monitor_tick(self):
         if self.monitor_enabled.get() and not self.busy and not self.root.grab_current():
-            self.refresh_versions()
+            self.refresh_versions(automatic=True)
         self.monitor_id = self.root.after(30000, self.monitor_tick)
 
     def show_versions(self, rows):
@@ -220,7 +292,7 @@ class ProjectUI:
                 self.version_table.selection_add(row)
         self.monitor_hint.set(f"{'감시 중 · 30초 간격' if self.monitor_enabled.get() else '수동 확인'} · {len(rows)}개 · "
                               f'{self.quiet_days.get()}일 변경 없음 → 후보 표시 · Ctrl/Shift로 여러 파일을 골라 묶으세요.')
-        self.status.set('버전 기록 갱신 완료 · 자동 AI 전송·파일 이동 없음 · 프로그램 종료 시 감시 중지')
+        self.status.set('버전 기록 갱신 완료 · 다음 실행에도 이 폴더의 감시 설정을 사용합니다.')
 
     def version_selection(self, _=None):
         selected = [self.version_items[r] for r in self.version_table.selection() if r in self.version_items]
@@ -228,16 +300,18 @@ class ProjectUI:
             self.status.set(f"{len(selected)}개 선택 · {selected[0]['path']}" +
                             (' · ' + selected[0]['warning'] if selected[0]['warning'] else ''))
 
-    def refresh_versions(self):
+    def refresh_versions(self, *, automatic=False):
         if self.busy:
             return
         try:
             monitor = VersionMonitor(self.new_engine(), self.quiet_days.get())
         except (ValueError, OSError) as error:
-            self.monitor_enabled.set(False)
+            self.set_monitor_stopped()
+            self.storage.add_event('버전 확인 실패', source=self.folder.get().strip() or None,
+                                   details={'failed': 1, 'error_type': type(error).__name__, 'automatic': automatic})
             messagebox.showerror('감시 시작 실패', str(error))
             return
-        self.run(lambda: monitor.refresh(self.cancel_event), self.show_versions)
+        self.run(lambda: monitor.refresh(self.cancel_event, automatic=automatic), self.show_versions)
 
     def version_action(self, action):
         if self.busy:

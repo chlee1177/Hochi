@@ -49,7 +49,8 @@ class VersionMonitor:
                 raise ValueError('감시 폴더에 접근할 수 없습니다. 디스크 연결을 확인하세요.')
             for directory, dirs, names in os.walk(root, followlinks=False, onerror=failed):
                 base = Path(directory)
-                dirs[:] = [name for name in dirs if not is_link(base / name) and not name.startswith('.hochi')]
+                dirs[:] = [name for name in dirs if not engine.is_private(base / name)
+                           and not is_link(base / name) and not name.startswith('.hochi')]
                 for name in names:
                     path = base / name
                     if (name.startswith(('.hochi', '.journal-', '~$')) or path.suffix.lower() in ('.tmp', '.part', '.crdownload')
@@ -57,7 +58,17 @@ class VersionMonitor:
                         continue
                     yield path
 
-    def refresh(self, cancel=None):
+    def refresh(self, cancel=None, *, automatic=False):
+        counts = dict(files=0, skipped=0, created=0, updated=0, renamed=0, removed=0, automatic=automatic)
+        with self.engine.record_failures('버전 확인', counts):
+            rows = self._refresh(cancel, counts)
+        changed = any(counts[key] for key in ('created', 'updated', 'renamed', 'removed'))
+        if not automatic or changed:
+            self.engine.record_activity('감시 변경 감지' if automatic else '버전 확인 완료', counts)
+        return rows
+
+    def _refresh(self, cancel, counts):
+        check_cancel(cancel)
         now = self.clock()
         with self.engine._locked():
             state = self.load()
@@ -75,19 +86,28 @@ class VersionMonitor:
                             checksum.update(chunk)
                     if snapshot(path) != before:
                         unstable.add(key)
+                        counts['skipped'] += 1
                         continue
                     scanned[key] = (before, checksum.hexdigest())
+                    counts['files'] += 1
                 except FileNotFoundError:
                     unstable.add(key)
+                    counts['skipped'] += 1
             # Preserve identity on an unambiguous rename/move, including our own moves.
             missing = defaultdict(list)
             for path, record in old.items():
                 if path not in scanned and path not in unstable and record.get('present'):
                     missing[record['sha256']].append(path)
+                    counts['removed'] += 1
             new_hashes = defaultdict(list)
-            for path, (_, checksum) in scanned.items():
-                if path not in old:
+            for path, (stamp, checksum) in scanned.items():
+                record = old.get(path)
+                if record is None:
                     new_hashes[checksum].append(path)
+                if not record or not record.get('present'):
+                    counts['created'] += 1
+                elif record['sha256'] != checksum or record['snapshot'] != stamp:
+                    counts['updated'] += 1
             for record in old.values():
                 if record.get('present') and record['path'] not in scanned and record['path'] not in unstable:
                     state['groups'].setdefault(record['group'], {})['activity_at'] = now
@@ -99,6 +119,9 @@ class VersionMonitor:
                 record = old.get(path)
                 if record is None and len(missing[checksum]) == len(new_hashes[checksum]) == 1:
                     record = old.pop(missing[checksum][0])
+                    counts['renamed'] += 1
+                    counts['removed'] -= 1
+                    counts['created'] -= 1
                 if record is None:
                     identity = uuid.uuid4().hex
                     record = {'id': identity, 'group': identity, 'first_seen': now, 'changed_at': now}
